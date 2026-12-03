@@ -1311,7 +1311,7 @@ if line_items and po_type_key == "Glass":
         price_per_unit = st.number_input("Price per ft² ($)", value=0.0, min_value=0.0,
                                           step=0.01, format="%.2f")
 
-    ship_to_text = st.text_area("Ship To", value=SHIP_TO_DEFAULT, height=100)
+    ship_to_text = st.text_area("Delivery To", value=SHIP_TO_DEFAULT, height=100)
 
     pcol1, pcol2 = st.columns(2)
     with pcol1:
@@ -1478,7 +1478,7 @@ elif line_items and po_type_key == "Aluminium":
                               help="Becomes 'payment_term_id' on the Odoo PO.")
         packaging_note  = st.text_input("Packing Note", value="Fully Corrugated Bundles, Paper Layer Separation", key="al_pack_note")
 
-    ship_to_text = st.text_area("Ship To", value=SHIP_TO_DEFAULT, height=100, key="al_ship_to")
+    ship_to_text = st.text_area("Delivery To", value=SHIP_TO_DEFAULT, height=100, key="al_ship_to")
 
     grand_total_al = subtotal_al
     st.write(f"**Grand Total: ${grand_total_al:,.2f}**")
