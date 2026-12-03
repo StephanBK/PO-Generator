@@ -448,7 +448,7 @@ def generate_aluminum_po_docx(
     run = p.add_run("PURCHASE ORDER")
     run.bold = True; run.font.size = Pt(16); run.font.small_caps = True
 
-    # ── TO / SHIP TO / PO NUMBER ──
+    # ── TO / DELIVERY TO / PO NUMBER ──
     row = table.add_row()
     c = row.cells[0]; c.merge(row.cells[2])
     p = c.paragraphs[0]; run = p.add_run("TO:"); run.bold = True; run.font.small_caps = True
@@ -463,7 +463,7 @@ def generate_aluminum_po_docx(
         c.add_paragraph().add_run(f"JOB LOCATION: {job_location}").bold = True
 
     c = row.cells[3]; c.merge(row.cells[5])
-    p = c.paragraphs[0]; run = p.add_run("SHIP TO:"); run.bold = True; run.font.small_caps = True
+    p = c.paragraphs[0]; run = p.add_run("DELIVERY TO:"); run.bold = True; run.font.small_caps = True
     for ln in ship_to_lines: c.add_paragraph().add_run(ln)
 
     c = row.cells[6]; c.merge(row.cells[8])
@@ -621,7 +621,7 @@ def generate_po_docx(
     """Glass PO generator — 3-table structure to prevent column-width fighting.
 
     Tables:
-      1. Header table (4 cols)  — logo + PURCHASE ORDER title + TO/SHIP TO/BILL TO
+      1. Header table (4 cols)  — logo + PURCHASE ORDER title + TO/DELIVERY TO/BILL TO
       2. Metadata table (7 cols) — PO Date / Number / Requisitioner / Lead Time /
          Shipped Via / Freight Terms / Terms
       3. Line items table (8 cols) — Item # / Description / Unit Size / QTY /
@@ -651,7 +651,7 @@ def generate_po_docx(
         tbl.allow_autofit = False
 
     # ─────────────────────────────────────────────────────────
-    # TABLE 1 — Header (logo + title + TO/SHIP TO/BILL TO)
+    # TABLE 1 — Header (logo + title + TO/DELIVERY TO/BILL TO)
     # 4 columns of equal width (4.4cm each, sums to 17.6cm; all 3 tables must sum to 17.6cm)
     # ─────────────────────────────────────────────────────────
     t1 = doc.add_table(rows=0, cols=4)
@@ -675,7 +675,7 @@ def generate_po_docx(
     run = p.add_run("PURCHASE ORDER")
     run.bold = True; run.font.size = Pt(16); run.font.small_caps = True
 
-    # Row 2: TO (cols 0-1) + SHIP TO (col 2) + BILL TO (col 3)
+    # Row 2: TO (cols 0-1) + DELIVERY TO (col 2) + BILL TO (col 3)
     row = t1.add_row()
     for i, w in enumerate(t1_widths):
         row.cells[i].width = w
@@ -693,7 +693,7 @@ def generate_po_docx(
         p = c.add_paragraph(); run = p.add_run(f"JOB LOCATION: {job_location}"); run.bold = True
 
     c = row.cells[2]
-    p = c.paragraphs[0]; run = p.add_run("SHIP TO:"); run.bold = True; run.font.small_caps = True
+    p = c.paragraphs[0]; run = p.add_run("DELIVERY TO:"); run.bold = True; run.font.small_caps = True
     for ln in ship_to_lines: c.add_paragraph().add_run(ln)
 
     c = row.cells[3]
@@ -1311,7 +1311,7 @@ if line_items and po_type_key == "Glass":
         price_per_unit = st.number_input("Price per ft² ($)", value=0.0, min_value=0.0,
                                           step=0.01, format="%.2f")
 
-    ship_to_text = st.text_area("Ship To", value=SHIP_TO_DEFAULT, height=100)
+    ship_to_text = st.text_area("Delivery To", value=SHIP_TO_DEFAULT, height=100)
 
     pcol1, pcol2 = st.columns(2)
     with pcol1:
@@ -1478,7 +1478,7 @@ elif line_items and po_type_key == "Aluminium":
                               help="Becomes 'payment_term_id' on the Odoo PO.")
         packaging_note  = st.text_input("Packing Note", value="Fully Corrugated Bundles, Paper Layer Separation", key="al_pack_note")
 
-    ship_to_text = st.text_area("Ship To", value=SHIP_TO_DEFAULT, height=100, key="al_ship_to")
+    ship_to_text = st.text_area("Delivery To", value=SHIP_TO_DEFAULT, height=100, key="al_ship_to")
 
     grand_total_al = subtotal_al
     st.write(f"**Grand Total: ${grand_total_al:,.2f}**")
