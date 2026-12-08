@@ -247,6 +247,59 @@ def fetch_products(po_type_key):
     except Exception as e:
         return [], str(e)
 
+@st.cache_data(ttl=120, show_spinner="Loading all purchasable products from Odoo...")
+def fetch_all_products():
+    """Every Odoo product that can be purchased, for the Other products PO.
+
+    Returns (products, error). Each product is a dict with:
+    id, tmpl_id, name, default_code, uom_name, is_storable, category, label.
+    """
+    try:
+        uid, models = get_odoo_connection()
+        rows = odoo_call(models, uid, "product.product", "search_read",
+            [[("purchase_ok", "=", True)]],
+            {"fields": ["id", "name", "default_code", "uom_id", "is_storable",
+                        "categ_id", "product_tmpl_id"],
+             "order": "default_code asc, name asc", "limit": 5000})
+        products = []
+        for r in rows:
+            prod = {
+                "id": r["id"],
+                "tmpl_id": r["product_tmpl_id"][0] if r.get("product_tmpl_id") else None,
+                "name": r.get("name") or "",
+                "default_code": r.get("default_code") or "",
+                "uom_name": r["uom_id"][1] if r.get("uom_id") else "",
+                "is_storable": bool(r.get("is_storable")),
+                "category": r["categ_id"][1] if r.get("categ_id") else "",
+            }
+            code = f"[{prod['default_code']}] " if prod["default_code"] else ""
+            prod["label"] = f"{code}{prod['name']}  ({prod['uom_name']})"
+            products.append(prod)
+        seen = {}
+        for prod in products:
+            n = seen.get(prod["label"], 0)
+            seen[prod["label"]] = n + 1
+            if n:
+                prod["label"] = f"{prod['label']}  #{prod['id']}"
+        return products, None
+    except Exception as e:
+        return [], str(e)
+
+
+@st.cache_data(ttl=120, show_spinner="Loading vendor prices from Odoo...")
+def fetch_vendor_prices(partner_id):
+    """Vendor price lines (product.supplierinfo) of one vendor. Returns (rows, error)."""
+    try:
+        uid, models = get_odoo_connection()
+        rows = odoo_call(models, uid, "product.supplierinfo", "search_read",
+            [[("partner_id", "=", partner_id)]],
+            {"fields": ["partner_id", "product_id", "product_tmpl_id", "price", "min_qty"],
+             "limit": 5000})
+        return rows, None
+    except Exception as e:
+        return [], str(e)
+
+
 # ─────────────────────────────────────────────────────────────
 # FILE PARSERS
 # ─────────────────────────────────────────────────────────────
@@ -591,6 +644,153 @@ def generate_aluminum_po_docx(
     c.paragraphs[0].add_run("Authorized by _____________________").font.size = Pt(9)
     row.cells[8].paragraphs[0].alignment = WD_ALIGN_PARAGRAPH.RIGHT
     row.cells[8].paragraphs[0].add_run(po_date).font.size = Pt(9)
+
+    buf = io.BytesIO()
+    doc.save(buf)
+    buf.seek(0)
+    return buf
+
+
+def generate_products_po_docx(
+    vendor_name, vendor_contact, vendor_email, vendor_address,
+    ship_to_lines, job_number, job_location,
+    po_date, po_number, requisitioner,
+    shipped_via, fob_point, terms,
+    lines,             # list of dicts with code, name, uom, qty, unit_price, note
+    logo_path=None,
+):
+    """PO document for the Other products PO. Same look as the aluminium PO;
+    the line table shows any Odoo product (code, description, unit)."""
+    doc = DocxDocument()
+    for section in doc.sections:
+        section.top_margin = section.bottom_margin = Cm(1.27)
+        section.left_margin = section.right_margin = Cm(1.27)
+    style = doc.styles["Normal"]
+    style.font.name = "Arial"
+    style.font.size = Pt(9)
+
+    subtotal = sum(l["unit_price"] * l["qty"] for l in lines)
+    # Item# | Code | Description | Unit | Qty | Unit Price | Total  (sums to 16.8cm)
+    col_widths = [Cm(1.2), Cm(2.4), Cm(6.4), Cm(1.6), Cm(1.4), Cm(1.8), Cm(2.0)]
+    last = len(col_widths) - 1
+
+    def _new_table(widths):
+        t = doc.add_table(rows=0, cols=len(widths))
+        t.alignment = WD_TABLE_ALIGNMENT.CENTER
+        t.style = "Table Grid"
+        t.autofit = False
+        for i, w in enumerate(widths):
+            t.columns[i].width = w
+        return t
+
+    table = _new_table(col_widths)
+    row = table.add_row()
+    c = row.cells[0]; c.merge(row.cells[2])
+    if logo_path and os.path.exists(logo_path):
+        _add_logo(c, logo_path)
+    c = row.cells[3]; c.merge(row.cells[last])
+    c.vertical_alignment = WD_ALIGN_VERTICAL.CENTER
+    p = c.paragraphs[0]; p.alignment = WD_ALIGN_PARAGRAPH.RIGHT
+    run = p.add_run("PURCHASE ORDER")
+    run.bold = True; run.font.size = Pt(16); run.font.small_caps = True
+
+    row = table.add_row()
+    c = row.cells[0]; c.merge(row.cells[1])
+    p = c.paragraphs[0]; run = p.add_run("TO:"); run.bold = True; run.font.small_caps = True
+    if vendor_contact: c.add_paragraph().add_run(vendor_contact)
+    c.add_paragraph().add_run(vendor_name)
+    if vendor_address:
+        for ln in vendor_address.split("\n"):
+            if ln.strip(): c.add_paragraph().add_run(ln)
+    c.add_paragraph()
+    c.add_paragraph().add_run(f"JOB NO.: {job_number}").bold = True
+    if job_location:
+        c.add_paragraph().add_run(f"JOB LOCATION: {job_location}").bold = True
+    c = row.cells[2]; c.merge(row.cells[3])
+    p = c.paragraphs[0]; run = p.add_run("SHIP TO:"); run.bold = True; run.font.small_caps = True
+    for ln in ship_to_lines: c.add_paragraph().add_run(ln)
+    c = row.cells[4]; c.merge(row.cells[last])
+    p = c.paragraphs[0]; run = p.add_run("P.O. Number:"); run.bold = True
+    c.add_paragraph().add_run(po_number)
+    c.add_paragraph().add_run(
+        "The P.O. number must appear on all related correspondence, shipping papers, and invoices."
+    ).font.size = Pt(7)
+
+    doc.add_paragraph()
+    meta_widths = [Cm(2.4), Cm(3.0), Cm(3.0), Cm(2.2), Cm(2.6), Cm(3.6)]
+    meta = _new_table(meta_widths)
+    row = meta.add_row()
+    for i, h in enumerate(["P.O. DATE", "P.O. NUMBER", "REQUISITIONER",
+                           "SHIPPED VIA", "FREIGHT TERMS", "TERMS"]):
+        row.cells[i].width = meta_widths[i]
+        p = row.cells[i].paragraphs[0]; p.alignment = WD_ALIGN_PARAGRAPH.CENTER
+        run = p.add_run(h); run.bold = True; run.font.size = Pt(7); run.font.small_caps = True
+        run.font.color.rgb = RGBColor(0xFF, 0xFF, 0xFF)
+        _add_shading(row.cells[i], BRAND_TEAL)
+    row = meta.add_row()
+    for i, v in enumerate([po_date, po_number, requisitioner, shipped_via, fob_point, terms]):
+        row.cells[i].width = meta_widths[i]
+        p = row.cells[i].paragraphs[0]; p.alignment = WD_ALIGN_PARAGRAPH.CENTER
+        p.add_run(str(v)).font.size = Pt(9)
+
+    doc.add_paragraph()
+    table = _new_table(col_widths)
+    row = table.add_row()
+    for i, h in enumerate(["ITEM\n#", "CODE", "DESCRIPTION", "UNIT", "QTY", "UNIT\nPRICE", "TOTAL"]):
+        row.cells[i].width = col_widths[i]
+        p = row.cells[i].paragraphs[0]; p.alignment = WD_ALIGN_PARAGRAPH.CENTER
+        run = p.add_run(h); run.bold = True; run.font.size = Pt(7.5); run.font.small_caps = True
+        run.font.color.rgb = RGBColor(0xFF, 0xFF, 0xFF)
+        _add_shading(row.cells[i], BRAND_TEAL)
+    for idx, line in enumerate(lines):
+        row = table.add_row()
+        total = line["unit_price"] * line["qty"]
+        desc = line["name"] + (f"\n{line['note']}" if line.get("note") else "")
+        vals = [str(idx + 1), line.get("code") or "-", desc, line.get("uom") or "",
+                f"{line['qty']:g}", f"${line['unit_price']:,.2f}" if line["unit_price"] else "-",
+                f"${total:,.2f}" if total else "-"]
+        for i, v in enumerate(vals):
+            row.cells[i].width = col_widths[i]
+            p = row.cells[i].paragraphs[0]
+            p.alignment = (WD_ALIGN_PARAGRAPH.LEFT if i == 2 else
+                           WD_ALIGN_PARAGRAPH.RIGHT if i == last else WD_ALIGN_PARAGRAPH.CENTER)
+            p.add_run(v).font.size = Pt(9)
+    for _ in range(3):
+        row = table.add_row()
+        row.cells[0].merge(row.cells[last])
+
+    def _cost_row(label, amount_str, bold=False):
+        r = table.add_row()
+        r.cells[0].merge(r.cells[3])
+        c2 = r.cells[4]; c2.merge(r.cells[5])
+        c2.paragraphs[0].alignment = WD_ALIGN_PARAGRAPH.RIGHT
+        c2.paragraphs[0].add_run(label).bold = bold
+        r.cells[last].paragraphs[0].alignment = WD_ALIGN_PARAGRAPH.RIGHT
+        run = r.cells[last].paragraphs[0].add_run(amount_str); run.bold = bold
+        return r
+
+    _cost_row("SUBTOTAL", f"${subtotal:,.2f}", bold=True)
+    _cost_row("SALES TAX", "")
+    _cost_row("SHIPPING AND HANDLING", "")
+    r = _cost_row("TOTAL", f"${subtotal:,.2f}", bold=True)
+    c = r.cells[0]
+    for ln in [
+        "1. Enter this order in accordance with the prices, terms, delivery method, and specifications listed in this purchase order.",
+        "2. Please notify us immediately if you are unable to ship as specified.",
+        "3. Send Invoices to accounts@inovues.com",
+        "4. Send all correspondence to:",
+        "   INOVUES, INC.",
+        "   2700 Post Oak Blvd, 2100, Houston, TX 77056",
+        "   (833) 466-8837 (INO-VUES)",
+        "   info@inovues.com",
+    ]:
+        c.add_paragraph().add_run(ln).font.size = Pt(7)
+    row = table.add_row()
+    row.cells[0].merge(row.cells[2])
+    c = row.cells[3]; c.merge(row.cells[5])
+    c.paragraphs[0].add_run("Authorized by _____________________").font.size = Pt(9)
+    row.cells[last].paragraphs[0].alignment = WD_ALIGN_PARAGRAPH.RIGHT
+    row.cells[last].paragraphs[0].add_run(po_date).font.size = Pt(9)
 
     buf = io.BytesIO()
     doc.save(buf)
@@ -1071,18 +1271,20 @@ def pick_products_ui(po_type_key, groups, candidates_for, key_prefix):
 if os.path.exists(LOGO_PATH):
     st.image(LOGO_PATH, width=180)
 st.title("📝 INOVUES PO Generator")
-st.caption("Generate Glass and Aluminium Purchase Orders from Odoo project files")
+st.caption("Generate Glass and Aluminium Purchase Orders from Odoo project files, "
+           "or a Purchase Order for any other Odoo product")
 
 # ── PO Type selector ──
-po_type = st.radio("Select PO Type", ["Glass PO", "Aluminium PO"],
+po_type = st.radio("Select PO Type", ["Glass PO", "Aluminium PO", "Other products PO"],
                    horizontal=True, label_visibility="collapsed")
-po_type_key = "Glass" if po_type == "Glass PO" else "Aluminium"
+po_type_key = {"Glass PO": "Glass", "Aluminium PO": "Aluminium"}.get(po_type, rules.OTHER)
 file_keyword = "Glass" if po_type_key == "Glass" else "cutting_list"
 
 st.divider()
 
 # ── Step 1: Project + File selection ──
-st.subheader("Step 1 — Select Project & File")
+st.subheader("Step 1 — Select Project & File" if po_type_key != rules.OTHER
+             else "Step 1 — Select Project (leave empty for a stock order)")
 
 col_proj, col_file = st.columns([1, 2])
 
@@ -1099,7 +1301,7 @@ attachments = []
 selected_attachment = None
 line_items = []
 
-if selected_project:
+if selected_project and po_type_key != rules.OTHER:
     project_id = project_map[selected_project]
     attachments, att_err = fetch_project_attachments(project_id, po_type_key)
 
@@ -1155,8 +1357,10 @@ if selected_project:
 
 # ── Manual upload fallback ──
 upload_label = "cutting_list optimizer .xlsx file" if po_type_key == "Aluminium" else "Glass .xlsx file"
-with st.expander("Or upload a file manually (fallback)", expanded=not selected_project):
-    uploaded = st.file_uploader(f"Upload {upload_label}", type=["xlsx"])
+with (st.expander("Or upload a file manually (fallback)", expanded=not selected_project)
+      if po_type_key != rules.OTHER else st.empty()):
+    uploaded = (st.file_uploader(f"Upload {upload_label}", type=["xlsx"])
+                if po_type_key != rules.OTHER else None)
     if uploaded:
         file_bytes = uploaded.read()
         if po_type_key == "Glass":
@@ -1535,6 +1739,166 @@ elif line_items and po_type_key == "Aluminium":
                             date_planned=lead_date_al,
                             project_id=project_map.get(selected_project) if selected_project else None,
                             products=al_products,
+                        )
+                        show_odoo_result(po_id, po_name, po_info)
+                    except Exception as e:
+                        st.error(f"❌ Error: {str(e)}")
+
+# ══════════════════════════════════════════════════════════════
+# OTHER PRODUCTS PO FLOW (Dec 2026): any purchasable Odoo product, no file
+# ══════════════════════════════════════════════════════════════
+elif po_type_key == rules.OTHER:
+    st.divider()
+    st.subheader("Step 2 — Select Vendor")
+    vendor_map, vendor_err = fetch_vendors()
+    if vendor_err:
+        st.error(f"Could not load vendors: {vendor_err}")
+    selected_vendor = st.selectbox("Select Vendor", options=list(vendor_map.keys()),
+                                   index=None, placeholder="Choose a vendor...", key="oth_vendor")
+    if not selected_vendor:
+        st.info("Select a vendor to continue. The products of this vendor are shown first.")
+        st.stop()
+    v = vendor_map[selected_vendor]
+    with st.expander("Vendor details", expanded=False):
+        st.text(f"Email: {v.get('email','')}")
+        st.text(f"Address: {v.get('full_address','')}")
+
+    all_products, prod_err = fetch_all_products()
+    if prod_err:
+        st.error(f"Could not load Odoo products: {prod_err}")
+        st.stop()
+    if not all_products:
+        st.error("Odoo has no product that can be purchased. Add the product in Odoo first.")
+        st.stop()
+    price_rows, price_err = fetch_vendor_prices(v["id"])
+    if price_err:
+        st.warning(f"Could not load the vendor prices: {price_err}. Type the prices by hand.")
+    vendor_lines = rules.vendor_lines_by_product(price_rows, v["id"], all_products)
+    ranked = rules.vendor_first(all_products, vendor_lines)
+    n_mine = sum(1 for p in ranked if p["of_vendor"])
+    labels = [("★ " if p["of_vendor"] else "") + p["label"] for p in ranked]
+    by_label = dict(zip(labels, ranked))
+
+    st.divider()
+    st.subheader("Step 3 — Products")
+    st.caption(f"★ = {selected_vendor} has a price for this product in Odoo ({n_mine} product"
+               f"{'' if n_mine == 1 else 's'}). They are shown first. Only products that are in Odoo "
+               f"can be ordered: add a missing product in Odoo first (with this vendor on its Purchase tab).")
+    n_lines = st.number_input("Number of lines", min_value=1, max_value=50, value=1, step=1, key="oth_n")
+
+    sh = st.columns([4, 1.2, 1.4, 2.5, 1.2])
+    for col, h in zip(sh, ["**Odoo product**", "**Qty**", "**Unit price ($)**", "**Note (optional)**", "**Total**"]):
+        col.markdown(h)
+    other_lines = []
+    for i in range(int(n_lines)):
+        c1, c2, c3, c4, c5 = st.columns([4, 1.2, 1.4, 2.5, 1.2])
+        pick = c1.selectbox(f"Product {i + 1}", labels, index=None, placeholder="Type to search...",
+                            key=f"oth_prod_{i}", label_visibility="collapsed")
+        prod = by_label.get(pick) if pick else None
+        qty = c2.number_input(f"Qty {i + 1}", min_value=0.0, value=1.0, step=1.0,
+                              key=f"oth_qty_{i}", label_visibility="collapsed")
+        price0, moq = rules.vendor_price(vendor_lines.get(prod["id"]) if prod else [], qty)
+        # The key holds the product, so a new product gets its own vendor price.
+        price = c3.number_input(f"Unit price {i + 1}", min_value=0.0, value=float(price0 or 0.0), step=0.01,
+                                format="%.2f", key=f"oth_price_{i}_{prod['id'] if prod else 0}",
+                                label_visibility="collapsed")
+        note = c4.text_input(f"Note {i + 1}", value="", key=f"oth_note_{i}", label_visibility="collapsed")
+        c5.write(f"${qty * price:,.2f}")
+        if prod and not prod["of_vendor"]:
+            c1.caption("This vendor has no price for this product in Odoo.")
+        elif prod and moq and qty < moq:
+            c1.caption(f"Below the vendor minimum ({moq:g} {prod['uom_name']}).")
+        other_lines.append({"product_id": prod["id"] if prod else None, "product_label": prod["name"] if prod else "",
+                            "code": prod["default_code"] if prod else "", "name": prod["name"] if prod else "",
+                            "uom": prod["uom_name"] if prod else "", "qty": qty, "unit_price": price, "note": note})
+
+    missing = [i + 1 for i, l in enumerate(other_lines) if not l["product_id"]]
+    zero_price = [i + 1 for i, l in enumerate(other_lines) if l["product_id"] and not l["unit_price"]]
+    if missing:
+        st.warning("Select an Odoo product for line " + ", ".join(map(str, missing))
+                   + ", or lower the number of lines.")
+    if zero_price:
+        st.warning("Line " + ", ".join(map(str, zero_price)) + " has a price of $0.00.")
+    order_lines_oth = [l for l in other_lines if l["product_id"] and l["qty"] > 0]
+    subtotal_oth = sum(l["qty"] * l["unit_price"] for l in order_lines_oth)
+    st.write(f"**{len(order_lines_oth)} line(s) | Subtotal: ${subtotal_oth:,.2f}**")
+
+    st.divider()
+    st.subheader("Step 4 — PO Details")
+    dcol1, dcol2 = st.columns(2)
+    with dcol1:
+        project_number = st.text_input("Project / PO Number", value="INO-", key="oth_proj_num")
+        requisitioner = st.text_input("Requisitioner", value="Stephan Ketterer", key="oth_req")
+        job_location = st.text_input("Job Location", value="", key="oth_job_loc")
+        from datetime import timedelta
+        lead_date_oth = st.date_input("Expected Delivery Date",
+                                      value=datetime.now().date() + timedelta(days=14),
+                                      key="oth_lead_date", help="Becomes 'date_planned' on the Odoo PO.")
+    with dcol2:
+        shipped_via = st.selectbox("Shipped Via", ["Air", "Ground"], index=1, key="oth_ship")
+        incoterm_map, incoterm_err = fetch_incoterms()
+        if incoterm_err:
+            st.warning(f"Could not load incoterms: {incoterm_err}")
+        incoterm_keys = list(incoterm_map.keys()) if incoterm_map else []
+        fob_idx = next((i for i, k in enumerate(incoterm_keys) if k.startswith("DAP")), 0)
+        fob_label = st.selectbox("Freight Terms", incoterm_keys, index=fob_idx if incoterm_keys else None,
+                                 key="oth_fob", help="Becomes 'incoterm_id' on the Odoo PO.")
+        fob_point = fob_label.split(" — ")[0] if fob_label else ""
+        payterm_map, payterm_err = fetch_payment_terms()
+        if payterm_err:
+            st.warning(f"Could not load payment terms: {payterm_err}")
+        payterm_keys = list(payterm_map.keys()) if payterm_map else []
+        net30_idx = next((i for i, k in enumerate(payterm_keys) if "30" in k.lower() and "balance" not in k.lower()
+                          and "10th" not in k.lower()), 0)
+        terms = st.selectbox("Payment Terms", payterm_keys, index=net30_idx if payterm_keys else None,
+                             key="oth_terms", help="Becomes 'payment_term_id' on the Odoo PO.")
+    ship_to_text = st.text_area("Ship To", value=SHIP_TO_DEFAULT, height=100, key="oth_ship_to")
+
+    st.divider()
+    st.subheader("Step 5 — Generate PO")
+    ready = bool(order_lines_oth) and not missing
+    if not selected_project:
+        st.info("No project selected: this is a stock order. Select a project in Step 1 for a job order.")
+    gcol1, gcol2 = st.columns(2)
+    with gcol1:
+        if st.button("📄 Generate Products PO (.docx)", disabled=not ready, key="oth_gen"):
+            po_buf = generate_products_po_docx(
+                vendor_name=v["name"], vendor_contact=v.get("contact_name", ""),
+                vendor_email=v.get("email", ""), vendor_address=v.get("full_address", ""),
+                ship_to_lines=[ln for ln in ship_to_text.split("\n") if ln.strip()],
+                job_number=project_number, job_location=job_location,
+                po_date=datetime.now().strftime("%m/%d/%Y"), po_number=project_number,
+                requisitioner=requisitioner, shipped_via=shipped_via,
+                fob_point=fob_point, terms=terms, lines=order_lines_oth, logo_path=LOGO_PATH,
+            )
+            st.session_state["oth_po_buf"] = po_buf.getvalue()
+            st.session_state["oth_po_buf_name"] = (f"INOVUES_PO_{project_number}_Products_"
+                                                   f"{datetime.now().strftime('%Y%m%d')}.docx")
+            st.success("✅ Products PO document ready!")
+        if "oth_po_buf" in st.session_state:
+            st.download_button("💾 Download Products PO .docx", data=st.session_state["oth_po_buf"],
+                               file_name=st.session_state.get("oth_po_buf_name", "INOVUES_PO_Products.docx"),
+                               mime="application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+                               key="oth_dl")
+    with gcol2:
+        if st.button("📝 Create Draft PO in Odoo", type="primary", disabled=not ready, key="oth_odoo"):
+            if "oth_po_buf" not in st.session_state:
+                st.warning("Generate the .docx first.")
+            else:
+                with st.spinner("Creating PO in Odoo..."):
+                    try:
+                        po_id, po_name, po_info = create_odoo_po(
+                            vendor=v, po_lines=order_lines_oth, price_per_unit=None,
+                            project_number=project_number, project_name=selected_project or "",
+                            po_number=project_number, requisitioner=requisitioner,
+                            subtotal=subtotal_oth, grand_total=subtotal_oth,
+                            po_buf=io.BytesIO(st.session_state["oth_po_buf"]),
+                            po_type=rules.OTHER, po_date_str=datetime.now().strftime("%m/%d/%Y"),
+                            payment_term_id=payterm_map.get(terms) if terms else None,
+                            incoterm_id=incoterm_map.get(fob_label) if fob_label else None,
+                            date_planned=lead_date_oth,
+                            project_id=project_map.get(selected_project) if selected_project else None,
+                            products=all_products,
                         )
                         show_odoo_result(po_id, po_name, po_info)
                     except Exception as e:

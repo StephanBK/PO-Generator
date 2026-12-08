@@ -68,3 +68,41 @@ def test_cut_list_prefix_is_ignored_when_the_number_fits():
     products = [{"id": 1, "default_code": "03210-CA"}, {"id": 2, "default_code": "03111-MF"}]
     assert rules.match_product(products, "SWR-IG-03210")["id"] == 1
     assert rules.match_candidates(products, "SWR-IG-03003") == []      # no such number in Odoo
+
+
+# ---------- Other products PO (Dec 2026) ----------
+PRODS = [{"id": 1, "tmpl_id": 10}, {"id": 2, "tmpl_id": 10}, {"id": 3, "tmpl_id": 30}, {"id": 4, "tmpl_id": 40}]
+
+
+def test_vendor_lines_template_line_covers_every_variant_and_other_vendors_are_ignored():
+    info = [
+        {"partner_id": [7, "V"], "product_id": False, "product_tmpl_id": [10, "T"], "price": 2.0, "min_qty": 0},
+        {"partner_id": [7, "V"], "product_id": [3, "P3"], "product_tmpl_id": [30, "T3"], "price": 5.0, "min_qty": 0},
+        {"partner_id": [8, "W"], "product_id": [4, "P4"], "product_tmpl_id": [40, "T4"], "price": 1.0, "min_qty": 0},
+    ]
+    got = rules.vendor_lines_by_product(info, 7, PRODS)
+    assert sorted(got) == [1, 2, 3]
+
+
+def test_vendor_price_uses_quantity_breaks_and_smallest_minimum_below_all():
+    lines = [{"price": 0.50, "min_qty": 100}, {"price": 0.40, "min_qty": 1000}]
+    assert rules.vendor_price(lines, 50) == (0.50, 100)       # below every minimum
+    assert rules.vendor_price(lines, 500) == (0.50, 100)
+    assert rules.vendor_price(lines, 1000) == (0.40, 100)
+    assert rules.vendor_price([], 5) == (None, None)
+
+
+def test_vendor_first_puts_the_vendor_products_first_and_keeps_the_rest():
+    got = rules.vendor_first(PRODS, {3: [{}]})
+    assert [p["id"] for p in got] == [3, 1, 2, 4]
+    assert [p["of_vendor"] for p in got] == [True, False, False, False]
+
+
+def test_other_products_lines_send_qty_price_and_product_name():
+    lines = [{"product_id": 3, "qty": 250, "unit_price": 0.5, "product_label": "Gasket 4003", "note": "black"},
+             {"product_id": 4, "qty": 0, "unit_price": 9.0, "product_label": "Skip me"}]
+    out = rules.build_order_lines(rules.OTHER, lines, None, {}, None)
+    assert len(out) == 1
+    v = out[0][2]
+    assert (v["product_id"], v["product_qty"], v["price_unit"]) == (3, 250, 0.5)
+    assert v["name"] == "Gasket 4003\nblack"

@@ -22,6 +22,19 @@ PRODUCTS = [
     (912, "Aluminum Profile 03210 CA, 20 ft 6 in", "03210-CA", "Units", True, "All / INOVUES / Aluminum Profiles & Plates"),
     (913, "Aluminum Profile 03111 BA, 16 ft 4 in", "03111-BA", "Units", True, "All / INOVUES / Aluminum Profiles & Plates"),
     (920, "Freight", "", "Units", False, "All / Services"),
+    (930, "Gasket 4003, 500 ft roll", "4003-02-00", "ft", True, "All / INOVUES / Gaskets"),
+    (931, "Dual Lock SJ3550, 2 in", "SJ3550CF", "Units", True, "All / INOVUES / Hardware"),
+]
+
+VENDOR_ID = 300
+# Vendor prices (product.supplierinfo). Gasket: price for the template, two quantity breaks.
+SUPPLIERINFO = [
+    {"id": 1, "partner_id": [VENDOR_ID, "Test Vendor"], "product_id": False, "product_tmpl_id": [5930, "Gasket"],
+     "price": 0.50, "min_qty": 100},
+    {"id": 2, "partner_id": [VENDOR_ID, "Test Vendor"], "product_id": False, "product_tmpl_id": [5930, "Gasket"],
+     "price": 0.40, "min_qty": 1000},
+    {"id": 3, "partner_id": [999, "Other Vendor"], "product_id": [931, "Dual Lock"], "product_tmpl_id": [5931, "x"],
+     "price": 9.0, "min_qty": 1},
 ]
 
 
@@ -117,8 +130,12 @@ class FakeOdoo:
     # products
     def _product_product__search_read(self, args, kw):
         domain = args[0]
-        word = next(c[2] for c in domain if isinstance(c, (list, tuple)) and c[0] == "categ_id.complete_name")
-        generic = next(c[2] for c in domain if isinstance(c, (list, tuple)) and c[0] == "name")
+        word = next((c[2] for c in domain if isinstance(c, (list, tuple)) and c[0] == "categ_id.complete_name"), None)
+        generic = next((c[2] for c in domain if isinstance(c, (list, tuple)) and c[0] == "name"), None)
+        if word is None:            # Other products PO: every purchasable product
+            return [{"id": pid, "name": name, "default_code": code or False, "uom_id": [1, uom],
+                     "is_storable": storable, "categ_id": [1, categ], "product_tmpl_id": [5000 + pid, name]}
+                    for pid, name, code, uom, storable, categ in PRODUCTS if pid not in self.hidden]
         out = []
         for pid, name, code, uom, storable, categ in PRODUCTS:
             if pid in self.hidden:
@@ -135,6 +152,10 @@ class FakeOdoo:
     def _product_product__read(self, args, kw):
         ids = args[0]
         return [{"id": p[0], "is_storable": p[4]} for p in PRODUCTS if p[0] in ids]
+
+    def _product_supplierinfo__search_read(self, args, kw):
+        partner = next(c[2] for c in args[0] if c[0] == "partner_id")
+        return [r for r in SUPPLIERINFO if r["partner_id"][0] == partner]
 
     # purchase order
     def _purchase_order__create(self, args, kw):
