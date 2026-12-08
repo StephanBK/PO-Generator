@@ -25,6 +25,10 @@ GENERIC_PRODUCT_NAMES = {
     "Aluminium": "SWR Aluminium Extrusion",
 }
 
+# The "Other products" PO type (Dec 2026): any purchasable Odoo product, no file.
+# It has no generic product: every line must be a real Odoo product.
+OTHER = "Products"
+
 # Unit names that mean "this product is counted by area".
 AREA_UNIT_NAMES = {"ft²", "ft2", "sq ft", "sqft", "sf", "m²", "m2"}
 
@@ -112,6 +116,11 @@ def line_description(po_type, line):
                                  str(line.get("size_str") or "").strip()) if x),
             f"Area: {float(line.get('area_total') or 0):.3f} ft²  |  Pieces: {line.get('qty')}",
         ]
+    elif po_type == OTHER:
+        parts = [
+            str(line.get("product_label") or "").strip(),
+            str(line.get("note") or "").strip(),
+        ]
     else:
         parts = [
             f"{line.get('profile', '')}: {line.get('length_in', '')}\" extrusion".strip(),
@@ -148,6 +157,64 @@ def build_order_lines(po_type, po_lines, price_per_unit, products_by_id, fallbac
 def order_total(order_lines):
     """Sum of quantity x price over lines made by `build_order_lines`."""
     return sum(v["product_qty"] * v["price_unit"] for _, _, v in order_lines)
+
+
+def vendor_lines_by_product(supplierinfo, partner_id, products):
+    """{product id: [vendor price lines of `partner_id`]} for the Other products PO.
+
+    supplierinfo  rows read from product.supplierinfo with "partner_id",
+                  "product_id" ([id, name] or False), "product_tmpl_id"
+                  ([id, name] or False), "price", "min_qty".
+    products      rows with "id" and "tmpl_id".
+
+    A price line with no product variant is for every variant of its
+    product template (that is how Odoo stores most vendor prices).
+    """
+    def _id(v):
+        return v[0] if isinstance(v, (list, tuple)) and v else (v or None)
+
+    by_tmpl = {}
+    for p in products:
+        by_tmpl.setdefault(p.get("tmpl_id"), []).append(p["id"])
+    out = {}
+    for row in supplierinfo:
+        if _id(row.get("partner_id")) != partner_id:
+            continue
+        pid = _id(row.get("product_id"))
+        targets = [pid] if pid else by_tmpl.get(_id(row.get("product_tmpl_id")), [])
+        for t in targets:
+            out.setdefault(t, []).append(row)
+    return out
+
+
+def vendor_price(lines, qty):
+    """(price, minimum quantity) of one vendor for `qty` units, or (None, None).
+
+    Several price lines with different minimum quantities are quantity
+    breaks: use the cheapest line whose minimum is reached. When no
+    minimum is reached, use the line with the smallest minimum.
+    """
+    lines = [l for l in lines or [] if l.get("price") is not None]
+    if not lines:
+        return None, None
+    moq = min(float(l.get("min_qty") or 0) for l in lines)
+    ok = [l for l in lines if float(l.get("min_qty") or 0) <= float(qty or 0)]
+    if ok:
+        best = min(ok, key=lambda l: float(l["price"]))
+    else:
+        best = min(lines, key=lambda l: float(l.get("min_qty") or 0))
+    return float(best["price"]), moq
+
+
+def vendor_first(products, vendor_lines):
+    """The products of this vendor first, then all other products.
+
+    Each product in the result gets "of_vendor" (True or False). The order
+    inside each group stays as given (Odoo sorts by code, then name).
+    """
+    mine = [dict(p, of_vendor=True) for p in products if p["id"] in vendor_lines]
+    rest = [dict(p, of_vendor=False) for p in products if p["id"] not in vendor_lines]
+    return mine + rest
 
 
 def line_ids_to_clear(odoo_lines, storable_by_product):

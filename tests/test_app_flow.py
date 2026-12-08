@@ -161,3 +161,64 @@ def test_a_wrong_api_key_shows_an_error_and_makes_no_order(monkeypatch):
     shown = " ".join(str(e.value) for e in list(at.error) + list(at.warning))
     assert "refused the API key (401)" in shown
     assert fake.created_orders == []
+
+
+def _other_products_page(at):
+    at.radio[0].set_value("Other products PO"); at.run()
+    assert not at.exception
+    _select(at, "Select Vendor", "Test Vendor"); at.run()
+    assert not at.exception
+
+
+def test_other_products_po_any_product_vendor_first_and_vendor_price(odoo):
+    at = AppTest.from_file("app.py", default_timeout=60).run()
+    _select(at, "Odoo Project", "INO-035 Test Job"); at.run()
+    _other_products_page(at)
+    box = next(b for b in at.selectbox if str(b.label) == "Product 1")
+    # the vendor's product (gasket) comes first and has a star; every purchasable product is there
+    assert box.options[0].startswith("★ [4003-02-00]")
+    assert any("Dual Lock" in o for o in box.options) and any("Freight" in o for o in box.options)
+    at.number_input(key="oth_n").set_value(2); at.run()
+    box = next(b for b in at.selectbox if str(b.label) == "Product 1")
+    box.select(box.options[0]); at.run()
+    at.number_input(key="oth_qty_0").set_value(1000.0); at.run()
+    # vendor price at 1000 ft = the quantity break $0.40
+    assert at.number_input(key="oth_price_0_930").value == pytest.approx(0.40)
+    box2 = next(b for b in at.selectbox if str(b.label) == "Product 2")
+    box2.select(next(o for o in box2.options if "Freight" in o)); at.run()
+    at.number_input(key="oth_price_1_920").set_value(150.0); at.run()
+    assert not at.exception
+    _button(at, "Generate Products PO").click(); at.run()
+    assert not at.exception
+    _button(at, "Create Draft PO in Odoo").click(); at.run()
+    assert not at.exception, at.exception
+    assert not at.error, [e.value for e in at.error]
+    order = odoo.created_orders[-1]
+    assert order["project_id"] == PROJECT_ID and order["partner_id"] == 300
+    assert order["origin"].endswith("/ Products PO")
+    lines = [l[2] for l in order["order_line"]]
+    assert [(l["product_id"], l["product_qty"], l["price_unit"]) for l in lines] == [(930, 1000.0, 0.4), (920, 1.0, 150.0)]
+    # rule 3: the stock gasket loses the project tag, the freight service keeps it
+    assert odoo.line_writes == [([700], {"analytic_distribution": False})]
+
+
+def test_other_products_po_cannot_be_created_with_an_empty_line(odoo):
+    at = AppTest.from_file("app.py", default_timeout=60).run()
+    _other_products_page(at)
+    assert _button(at, "Create Draft PO in Odoo").disabled
+    assert any("Select an Odoo product for line 1" in w.value for w in at.warning)
+
+
+def test_other_products_po_without_project_is_a_stock_order(odoo):
+    at = AppTest.from_file("app.py", default_timeout=60).run()
+    _other_products_page(at)
+    box = next(b for b in at.selectbox if str(b.label) == "Product 1")
+    box.select(next(o for o in box.options if "Dual Lock" in o)); at.run()
+    # this vendor has no price for Dual Lock: the person types it, and the app says why
+    at.number_input(key="oth_price_0_931").set_value(8.5); at.run()
+    _button(at, "Generate Products PO").click(); at.run()
+    _button(at, "Create Draft PO in Odoo").click(); at.run()
+    assert not at.exception
+    order = odoo.created_orders[-1]
+    assert "project_id" not in order and odoo.line_writes == []
+    assert order["order_line"][0][2]["price_unit"] == 8.5
