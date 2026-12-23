@@ -1,6 +1,7 @@
 # Test suite for purchase orders: PO Generator
 
-**State on Dec 23 2026: built, never run.** Only the syntax was checked and the tests were listed.
+**State on Dec 23 2026: run with the simulated Odoo.** Parts 1 to 5 (128 tests): 105 passed, 23 xfailed, 0 failed. All 15 bugs are proven.
+Part 6 (the Odoo test copy) has not run yet.
 The expected numbers come from reading the code and from hand arithmetic.
 
 Run (parts 1 to 5, no real Odoo, no network):
@@ -13,13 +14,13 @@ Run (parts 1 to 5, no real Odoo, no network):
 | 1 | `test_1_rules.py` | glass by area or pieces, profile match, vendor prices, project tag |
 | 2 | `test_2_files.py` | cut list and optimizer files (good, old, broken), Word documents |
 | 3 | `test_3_page.py` | the 3 PO types, clicked like a person; Odoo problems |
-| 4 | `test_4_bugs.py` | suspected bugs of the page |
+| 4 | `test_4_bugs.py` | bugs of the page |
 | 5 | `test_5_copy_guard.py` | the lock against the live Odoo, the list of what to delete |
 | 6 | `test_6_odoo_copy.py` | 2 orders in the real Odoo test copy |
 
 Helpers: `sim.py` (simulated Odoo), `page.py` (clicks), `appcode.py` (single functions of app.py).
 
-## Suspected bugs (found by reading the code, not proven yet)
+## Bugs (proven with the simulated Odoo on Dec 23 2026, not fixed)
 
 | No. | What goes wrong |
 |---|---|
@@ -37,6 +38,7 @@ Helpers: `sim.py` (simulated Odoo), `page.py` (clicks), `appcode.py` (single fun
 | P12 | An expired vendor price is still used |
 | P13 | Long quantities are rounded in the Products document (12,345.75 shows as 12345.8) |
 | P14 | One short Odoo problem stays on the page for up to 5 minutes |
+| P15 | Optimizer file with only-digit part numbers: the first 0 is lost, 03111 is written as 3111 on the PO |
 
 ## Decisions for Stephan (tests with the mark `decision` pin what the app does today)
 

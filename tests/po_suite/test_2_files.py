@@ -1,6 +1,8 @@
 """Part 2: the files that go in (cut list, optimizer) and the Word document that comes out."""
+import io
 import math
 
+import openpyxl
 import pytest
 
 from .helpers import must, suspected_bug
@@ -73,11 +75,21 @@ def test_a_row_with_no_area_is_reported(appcode, area):
 
 # ---------------- optimizer file ----------------
 def test_sticks_are_counted_per_profile_and_length(appcode):
-    rows = [("03111", 16.333, "a"), ("03111", 16.333, "b"), ("03111", 20.5, "c"), ("03210", 20.5, "d")]
+    rows = [("03111-MF", 16.333, "a"), ("03111-MF", 16.333, "b"), ("03111-MF", 20.5, "c"), ("03210-MF", 20.5, "d")]
     lines, err = appcode["parse_optimizer_file"](optimizer_file(rows))
     assert err is None and [(l["profile"], l["length_ft"], l["qty"]) for l in lines] == \
-        [("03111", 16.333, 2), ("03111", 20.5, 1), ("03210", 20.5, 1)]
+        [("03111-MF", 16.333, 2), ("03111-MF", 20.5, 1), ("03210-MF", 20.5, 1)]
     assert lines[0]["length_in"] == 195.996                                      # 16.333 x 12
+
+
+@suspected_bug("BUG P15", "when all part numbers in the file are only digits, the first 0 is lost: 03111 is written as 3111 on the PO")
+def test_a_part_number_keeps_its_first_zero(appcode):
+    content = optimizer_file([("03111", 16.0, "a"), ("03210", 20.5, "b")])
+    cells = [r[0].value for r in openpyxl.load_workbook(io.BytesIO(content)).active.iter_rows()]
+    assert "03111" in cells and "03210" in cells                                 # the file itself has the 0
+    lines, err = appcode["parse_optimizer_file"](content)
+    assert err is None and [l["qty"] for l in lines] == [1, 1]
+    must([l["profile"] for l in lines] == ["03111", "03210"], f"the app reads {[l['profile'] for l in lines]}")
 
 
 def test_rows_that_are_not_sticks_are_left_out(appcode):
