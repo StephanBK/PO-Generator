@@ -16,6 +16,7 @@ $1,000 of glass became $2,000 of project cost (bill + manufacturing order).
 `line_ids_to_clear` finds the lines where the tag must be removed.
 """
 
+import math
 import re
 
 # Products that the PO Generator used for every line before Nov 2026.
@@ -157,6 +158,33 @@ def build_order_lines(po_type, po_lines, price_per_unit, products_by_id, fallbac
 def order_total(order_lines):
     """Sum of quantity x price over lines made by `build_order_lines`."""
     return sum(v["product_qty"] * v["price_unit"] for _, _, v in order_lines)
+
+
+def same_total(order_lines, amount):
+    """True when an Odoo order of `amount` (before tax) can be the order made from `order_lines`.
+    Odoo rounds each price and each line to cents, so a small difference is normal."""
+    slack = sum(0.01 + 0.005 * v["product_qty"] for _, _, v in order_lines)
+    return abs(order_total(order_lines) - float(amount or 0)) <= slack
+
+
+def cell_number(value):
+    """The number in a cell of a cut list, or None when there is none ("5 pcs", empty, NaN)."""
+    try:
+        n = float(value)
+    except (TypeError, ValueError):
+        return None
+    return n if math.isfinite(n) else None
+
+
+def glass_row_problem(qty, area_each, area_total):
+    """Why this glass row cannot be ordered, or "" when it is good. A row that cannot be read must
+    never disappear: glass would be missing on the PO, and nobody would know."""
+    n = cell_number(qty)
+    if n is None or n < 0 or n != int(n):
+        return f"the quantity '{'' if qty is None or qty != qty else qty}' is not a whole number"
+    if n > 0 and not all((cell_number(a) or 0) > 0 for a in (area_each, area_total)):
+        return "the area is missing or 0"
+    return ""
 
 
 def vendor_lines_by_product(supplierinfo, partner_id, products):

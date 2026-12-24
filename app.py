@@ -3,6 +3,7 @@ import pandas as pd
 import base64
 import os
 import io
+import threading
 from datetime import datetime
 from docx import Document as DocxDocument
 from docx.shared import Inches, Pt, Cm, RGBColor
@@ -322,8 +323,16 @@ def parse_glass_file(file_bytes):
         # Older files have no such column, so glass_type stays "".
         gt_col = next((c for c in df.columns
                        if str(c).strip().lower() == "glass type"), None)
-        lines = []
+        lines, problems = [], []
+        cells = [c for c in ("Glass Width (1/16)", "Glass Height (1/16)", "Area Each (ft²)", "Qty", "Area Total (ft²)")
+                 if c in df.columns]
         for _, row in df.iterrows():
+            if row[cells].isna().all():
+                continue                # a note under the table, not a piece of glass
+            problem = rules.glass_row_problem(row.get("Qty"), row.get("Area Each (ft²)"), row.get("Area Total (ft²)"))
+            if problem:
+                problems.append(f"row {row['Tag']}: {problem}")
+                continue
             try:
                 glass_type = ""
                 if gt_col is not None and pd.notna(row.get(gt_col)):
@@ -344,8 +353,11 @@ def parse_glass_file(file_bytes):
                         "area_total": round(area_total, 2),
                         "description": "",
                     })
-            except Exception:
-                continue
+            except Exception as e:
+                problems.append(f"row {row['Tag']}: {e}")
+        if problems:
+            return [], ("Correct these rows in the file, then select it again: " + "; ".join(problems[:20])
+                        + (f"; and {len(problems) - 20} more" if len(problems) > 20 else ""))
         return lines, None
     except Exception as e:
         return [], str(e)
@@ -1061,8 +1073,11 @@ def create_odoo_po(vendor, po_lines, price_per_unit, project_number, project_nam
                     po_number, requisitioner, subtotal, grand_total, po_buf,
                     po_type, po_date_str,
                     payment_term_id=None, incoterm_id=None,
-                    date_planned=None, project_id=None, products=None):
+                    date_planned=None, project_id=None, products=None, again=False):
     """Create a draft purchase.order in Odoo.
+
+    Raises SameOrderExists, and makes nothing, when Odoo already has an order with this source
+    document, vendor and total. again=True: the person said that a second one is correct.
 
     Optional fields:
       payment_term_id  int, account.payment.term ID. From the Terms dropdown.
@@ -1082,7 +1097,8 @@ def create_odoo_po(vendor, po_lines, price_per_unit, project_number, project_nam
     when a match is found, user_id is set on the PO.
 
     Returns (po_id, po_name, info). info has project_linked, tags_cleared,
-    generic_lines.
+    generic_lines, problems (steps that failed AFTER Odoo had the order: they
+    never raise, because the person would think that there is no order).
     """
     uid, models = get_odoo_connection()
 
@@ -1141,15 +1157,41 @@ def create_odoo_po(vendor, po_lines, price_per_unit, project_number, project_nam
         if matched_uid:
             po_vals["user_id"] = matched_uid
 
-    po_id = oc("purchase.order", "create", [po_vals])
+    def same_orders():
+        rows = oc("purchase.order", "search_read",
+                  [[("origin", "=", po_vals["origin"]), ("partner_id", "=", vendor["id"]), ("state", "!=", "cancel")]],
+                  {"fields": ["name", "state", "amount_untaxed"]})
+        return [r for r in rows if rules.same_total(order_lines, r.get("amount_untaxed"))]
+
+    problems = []
+
+    def after(what, step):
+        """One step after Odoo has the order. A failure is written down, never raised."""
+        try:
+            return step()
+        except Exception as e:
+            problems.append(f"{what} ({e})")
+
+    with order_lock():          # 2 people who click at the same time: the second one waits, then looks
+        before = same_orders()
+        if before and not again:
+            raise SameOrderExists([r["name"] for r in before])
+        try:
+            po_id = oc("purchase.order", "create", [po_vals])
+        except odoo_json2.OdooNoAnswer as e:
+            known = {r["id"] for r in before}
+            new = [r for r in after("Look for the order", same_orders) or [] if r["id"] not in known]
+            if not new:
+                raise Exception(f"{e}. It is not clear if Odoo has this order. Wait a few minutes, then look in Odoo "
+                                f"or click again: the app first checks if the order exists.") from e
+            po_id = new[0]["id"]
     if isinstance(po_id, (list, tuple)):
         po_id = po_id[0]
-    po_data = oc("purchase.order", "read", [[po_id]], {"fields": ["name"]})
+    po_data = after("The PO number was not read", lambda: oc("purchase.order", "read", [[po_id]], {"fields": ["name"]}))
     po_name = po_data[0]["name"] if po_data else f"ID {po_id}"
 
     # Rule 3: remove the project tag from stock lines.
-    tags_cleared = 0
-    if project_id:
+    def clear_tags():
         odoo_lines = oc("purchase.order.line", "search_read",
                         [[("order_id", "=", po_id)]],
                         {"fields": ["id", "product_id", "analytic_distribution"]})
@@ -1161,24 +1203,26 @@ def create_odoo_po(vendor, po_lines, price_per_unit, project_number, project_nam
         to_clear = rules.line_ids_to_clear(odoo_lines, storable)
         if to_clear:
             oc("purchase.order.line", "write", [to_clear, {"analytic_distribution": False}])
-            tags_cleared = len(to_clear)
+        return len(to_clear)
+    tags_cleared = (after("The project tag is still on the stock lines, so their cost can reach the project 2 times: "
+                          "remove the analytic distribution from the stock lines in Odoo", clear_tags) or 0) if project_id else 0
 
     # Attach docx
-    oc("ir.attachment", "create", [{
+    after("The Word file is not attached to the order: download it and attach it by hand", lambda: oc("ir.attachment", "create", [{
         "name":      f"INOVUES_PO_{po_number}_{po_type}_{datetime.now().strftime('%Y%m%d')}.docx",
         "type":      "binary",
         "datas":     base64.b64encode(po_buf.getvalue()).decode("utf-8"),
         "res_model": "purchase.order",
         "res_id":    po_id,
         "mimetype":  "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
-    }])
+    }]))
 
     # Chatter message
     project_note = (f"Odoo project: linked. Project tag removed from {tags_cleared} stock line(s) (rule 3)."
                     if project_id else "Odoo project: NOT linked (no project selected).")
     generic_note = (f"<br/>Generic product on {generic_lines} line(s): the receipt will not add to real stock."
                     if generic_lines else "")
-    oc("purchase.order", "message_post", [[po_id]], {
+    after("The note is not on the order", lambda: oc("purchase.order", "message_post", [[po_id]], {
         "body": (
             f"<b>📝 PO from INOVUES PO Generator</b><br/>"
             f"Project: {project_name}<br/>"
@@ -1194,15 +1238,76 @@ def create_odoo_po(vendor, po_lines, price_per_unit, project_number, project_nam
         "body_is_html": True,
         "message_type": "comment",
         "subtype_xmlid": "mail.mt_comment",
-    })
+    }))
     info = {"project_linked": bool(project_id), "tags_cleared": tags_cleared,
-            "generic_lines": generic_lines}
+            "generic_lines": generic_lines, "problems": problems}
     return po_id, po_name, info
+
+
+class SameOrderExists(Exception):
+    """Odoo already has this order. `names` = the PO numbers."""
+    def __init__(self, names):
+        super().__init__(", ".join(names))
+        self.names = names
+
+
+@st.cache_resource
+def order_lock():
+    """One lock for all visitors of this app."""
+    return threading.Lock()
+
+
+def current_document(key, fingerprint):
+    """True when the Word file in the session (st.session_state[key]) was made from the numbers and
+    texts that are on the page now. An older file is thrown away, so nobody can download or attach it."""
+    if key not in st.session_state:
+        return False
+    if st.session_state.get(f"{key}_made_from") == fingerprint:
+        return True
+    del st.session_state[key]
+    st.warning("Something changed after the document was made. Generate the .docx again.")
+    return False
+
+
+def keep_document(key, content, name, fingerprint):
+    st.session_state[key] = content
+    st.session_state[f"{key}_name"] = name
+    st.session_state[f"{key}_made_from"] = fingerprint
+
+
+def create_and_show(key, fingerprint, **order):
+    """The button "Create Draft PO in Odoo": make the order one time and show the result."""
+    again_key = f"{key}_again"
+    with st.spinner("Creating PO in Odoo..."):
+        try:
+            result = create_odoo_po(po_buf=io.BytesIO(st.session_state[key]),
+                                    again=bool(st.session_state.get(again_key)), **order)
+        except SameOrderExists as e:
+            st.session_state[f"{key}_exists"] = (fingerprint, e.names)
+            return
+        except Exception as e:
+            st.error(f"❌ Error: {str(e)}")
+            return
+    st.session_state.pop(f"{key}_exists", None)
+    show_odoo_result(*result)
+
+
+def ask_again(key, fingerprint):
+    """After a click on an order that Odoo already has: say so, and let the person decide."""
+    made_from, names = st.session_state.get(f"{key}_exists", (None, []))
+    if made_from != fingerprint:
+        return
+    st.warning(f"Nothing was created. Odoo already has this order: **{', '.join(names)}** (same project number, "
+               f"vendor and total).")
+    st.checkbox("I want to order the same again. Then click Create one more time.", key=f"{key}_again")
 
 
 def show_odoo_result(po_id, po_name, info):
     """Tell the person what Odoo now holds for the new draft order."""
     st.success(f"✅ Draft PO **{po_name}** created in Odoo!")
+    if info["problems"]:
+        st.warning(f"**{po_name} is in Odoo. Do not create it again.** These steps failed after that:\n\n"
+                   + "\n".join(f"- {p}" for p in info["problems"]))
     st.info(f"🔗 {ODOO_URL}/web#id={po_id}&model=purchase.order&view_type=form")
     if info["project_linked"]:
         st.caption(f"Linked to the Odoo project. Project tag removed from "
@@ -1534,28 +1639,29 @@ if line_items and po_type_key == "Glass":
     st.divider()
     st.subheader("Step 4 — Generate PO")
     vendor_ready = selected_vendor is not None and vendor_map
+    v = vendor_map[selected_vendor] if vendor_ready else {"name": "", "id": None}
+    doc_args = dict(
+        vendor_name=v["name"], vendor_contact=v.get("contact_name", ""),
+        vendor_email=v.get("email", ""), vendor_address=v.get("full_address", ""),
+        ship_to_lines=[ln for ln in ship_to_text.split("\n") if ln.strip()],
+        job_number=project_number, job_location=job_location,
+        po_date=datetime.now().strftime("%m/%d/%Y"), po_number=project_number,
+        requisitioner=requisitioner, lead_time=lead_time, shipped_via=shipped_via,
+        fob_point=fob_point, terms=terms, glass_lines=line_items,
+        price_per_sqft=price_per_unit, packaging_cost=packaging_cost,
+        shipping_cost=shipping_cost, sales_tax=sales_tax, other_cost=other_cost,
+        packaging_note=packaging_note, unit_label="ft²",
+        logo_path=LOGO_PATH,
+    )
+    fingerprint = repr((selected_project, doc_args))
     gcol1, gcol2 = st.columns(2)
 
     with gcol1:
         if st.button("📄 Generate PO (.docx)", disabled=not vendor_ready, key="glass_gen"):
-            v = vendor_map[selected_vendor]
-            po_buf = generate_po_docx(
-                vendor_name=v["name"], vendor_contact=v.get("contact_name", ""),
-                vendor_email=v.get("email", ""), vendor_address=v.get("full_address", ""),
-                ship_to_lines=[ln for ln in ship_to_text.split("\n") if ln.strip()],
-                job_number=project_number, job_location=job_location,
-                po_date=datetime.now().strftime("%m/%d/%Y"), po_number=project_number,
-                requisitioner=requisitioner, lead_time=lead_time, shipped_via=shipped_via,
-                fob_point=fob_point, terms=terms, glass_lines=line_items,
-                price_per_sqft=price_per_unit, packaging_cost=packaging_cost,
-                shipping_cost=shipping_cost, sales_tax=sales_tax, other_cost=other_cost,
-                packaging_note=packaging_note, unit_label="ft²",
-                logo_path=LOGO_PATH,
-            )
-            st.session_state["po_buf"] = po_buf.getvalue()
-            st.session_state["po_buf_name"] = f"INOVUES_PO_{project_number}_Glass_{datetime.now().strftime('%Y%m%d')}.docx"
+            keep_document("po_buf", generate_po_docx(**doc_args).getvalue(),
+                          f"INOVUES_PO_{project_number}_Glass_{datetime.now().strftime('%Y%m%d')}.docx", fingerprint)
             st.success("✅ PO document ready!")
-        if "po_buf" in st.session_state:
+        if current_document("po_buf", fingerprint):
             st.download_button("💾 Download PO .docx", data=st.session_state["po_buf"],
                                file_name=st.session_state.get("po_buf_name", "INOVUES_PO.docx"),
                                mime="application/vnd.openxmlformats-officedocument.wordprocessingml.document")
@@ -1565,25 +1671,20 @@ if line_items and po_type_key == "Glass":
             if "po_buf" not in st.session_state:
                 st.warning("Generate the .docx first.")
             else:
-                with st.spinner("Creating PO in Odoo..."):
-                    try:
-                        v = vendor_map[selected_vendor]
-                        po_id, po_name, po_info = create_odoo_po(
-                            vendor=v, po_lines=line_items, price_per_unit=price_per_unit,
-                            project_number=project_number, project_name=selected_project or "",
-                            po_number=project_number, requisitioner=requisitioner,
-                            subtotal=subtotal, grand_total=grand_total,
-                            po_buf=io.BytesIO(st.session_state["po_buf"]),
-                            po_type="Glass", po_date_str=datetime.now().strftime("%m/%d/%Y"),
-                            payment_term_id=payterm_map.get(terms) if terms else None,
-                            incoterm_id=incoterm_map.get(fob_label) if fob_label else None,
-                            date_planned=lead_date,
-                            project_id=project_map.get(selected_project) if selected_project else None,
-                            products=glass_products,
-                        )
-                        show_odoo_result(po_id, po_name, po_info)
-                    except Exception as e:
-                        st.error(f"❌ Error: {str(e)}")
+                create_and_show(
+                    "po_buf", fingerprint,
+                    vendor=v, po_lines=line_items, price_per_unit=price_per_unit,
+                    project_number=project_number, project_name=selected_project or "",
+                    po_number=project_number, requisitioner=requisitioner,
+                    subtotal=subtotal, grand_total=grand_total,
+                    po_type="Glass", po_date_str=datetime.now().strftime("%m/%d/%Y"),
+                    payment_term_id=payterm_map.get(terms) if terms else None,
+                    incoterm_id=incoterm_map.get(fob_label) if fob_label else None,
+                    date_planned=lead_date,
+                    project_id=project_map.get(selected_project) if selected_project else None,
+                    products=glass_products,
+                )
+        ask_again("po_buf", fingerprint)
 
 # ══════════════════════════════════════════════════════════════
 # ALUMINIUM PO FLOW
@@ -1690,27 +1791,28 @@ elif line_items and po_type_key == "Aluminium":
     st.divider()
     st.subheader("Step 4 — Generate PO")
     vendor_ready = selected_vendor is not None and vendor_map
+    v = vendor_map[selected_vendor] if vendor_ready else {"name": "", "id": None}
+    doc_args = dict(
+        vendor_name=v["name"], vendor_contact=v.get("contact_name", ""),
+        vendor_email=v.get("email", ""), vendor_address=v.get("full_address", ""),
+        ship_to_lines=[ln for ln in ship_to_text.split("\n") if ln.strip()],
+        job_number=project_number, job_location=job_location,
+        po_date=datetime.now().strftime("%m/%d/%Y"), po_number=project_number,
+        requisitioner=requisitioner, shipped_via=shipped_via,
+        fob_point=fob_point, terms=terms,
+        al_lines=line_items,
+        packaging_note=packaging_note,
+        logo_path=LOGO_PATH,
+    )
+    fingerprint = repr((selected_project, doc_args))
     gcol1, gcol2 = st.columns(2)
 
     with gcol1:
         if st.button("📄 Generate Aluminium PO (.docx)", disabled=not vendor_ready, key="al_gen"):
-            v = vendor_map[selected_vendor]
-            po_buf = generate_aluminum_po_docx(
-                vendor_name=v["name"], vendor_contact=v.get("contact_name", ""),
-                vendor_email=v.get("email", ""), vendor_address=v.get("full_address", ""),
-                ship_to_lines=[ln for ln in ship_to_text.split("\n") if ln.strip()],
-                job_number=project_number, job_location=job_location,
-                po_date=datetime.now().strftime("%m/%d/%Y"), po_number=project_number,
-                requisitioner=requisitioner, shipped_via=shipped_via,
-                fob_point=fob_point, terms=terms,
-                al_lines=line_items,
-                packaging_note=packaging_note,
-                logo_path=LOGO_PATH,
-            )
-            st.session_state["al_po_buf"] = po_buf.getvalue()
-            st.session_state["al_po_buf_name"] = f"INOVUES_PO_{project_number}_Aluminium_{datetime.now().strftime('%Y%m%d')}.docx"
+            keep_document("al_po_buf", generate_aluminum_po_docx(**doc_args).getvalue(),
+                          f"INOVUES_PO_{project_number}_Aluminium_{datetime.now().strftime('%Y%m%d')}.docx", fingerprint)
             st.success("✅ Aluminium PO document ready!")
-        if "al_po_buf" in st.session_state:
+        if current_document("al_po_buf", fingerprint):
             st.download_button("💾 Download Aluminium PO .docx",
                                data=st.session_state["al_po_buf"],
                                file_name=st.session_state.get("al_po_buf_name", "INOVUES_PO_Aluminium.docx"),
@@ -1722,27 +1824,22 @@ elif line_items and po_type_key == "Aluminium":
             if "al_po_buf" not in st.session_state:
                 st.warning("Generate the .docx first.")
             else:
-                with st.spinner("Creating PO in Odoo..."):
-                    try:
-                        v = vendor_map[selected_vendor]
-                        # Each line goes to Odoo with its own product, quantity and
-                        # unit price (before Nov 2026 every line was sent at $1.00).
-                        po_id, po_name, po_info = create_odoo_po(
-                            vendor=v, po_lines=line_items, price_per_unit=None,
-                            project_number=project_number, project_name=selected_project or "",
-                            po_number=project_number, requisitioner=requisitioner,
-                            subtotal=subtotal_al, grand_total=grand_total_al,
-                            po_buf=io.BytesIO(st.session_state["al_po_buf"]),
-                            po_type="Aluminium", po_date_str=datetime.now().strftime("%m/%d/%Y"),
-                            payment_term_id=payterm_map.get(terms) if terms else None,
-                            incoterm_id=incoterm_map.get(fob_label) if fob_label else None,
-                            date_planned=lead_date_al,
-                            project_id=project_map.get(selected_project) if selected_project else None,
-                            products=al_products,
-                        )
-                        show_odoo_result(po_id, po_name, po_info)
-                    except Exception as e:
-                        st.error(f"❌ Error: {str(e)}")
+                # Each line goes to Odoo with its own product, quantity and
+                # unit price (before Nov 2026 every line was sent at $1.00).
+                create_and_show(
+                    "al_po_buf", fingerprint,
+                    vendor=v, po_lines=line_items, price_per_unit=None,
+                    project_number=project_number, project_name=selected_project or "",
+                    po_number=project_number, requisitioner=requisitioner,
+                    subtotal=subtotal_al, grand_total=grand_total_al,
+                    po_type="Aluminium", po_date_str=datetime.now().strftime("%m/%d/%Y"),
+                    payment_term_id=payterm_map.get(terms) if terms else None,
+                    incoterm_id=incoterm_map.get(fob_label) if fob_label else None,
+                    date_planned=lead_date_al,
+                    project_id=project_map.get(selected_project) if selected_project else None,
+                    products=al_products,
+                )
+        ask_again("al_po_buf", fingerprint)
 
 # ══════════════════════════════════════════════════════════════
 # OTHER PRODUCTS PO FLOW (Dec 2026): any purchasable Odoo product, no file
@@ -1859,23 +1956,23 @@ elif po_type_key == rules.OTHER:
     ready = bool(order_lines_oth) and not missing
     if not selected_project:
         st.info("No project selected: this is a stock order. Select a project in Step 1 for a job order.")
+    doc_args = dict(
+        vendor_name=v["name"], vendor_contact=v.get("contact_name", ""),
+        vendor_email=v.get("email", ""), vendor_address=v.get("full_address", ""),
+        ship_to_lines=[ln for ln in ship_to_text.split("\n") if ln.strip()],
+        job_number=project_number, job_location=job_location,
+        po_date=datetime.now().strftime("%m/%d/%Y"), po_number=project_number,
+        requisitioner=requisitioner, shipped_via=shipped_via,
+        fob_point=fob_point, terms=terms, lines=order_lines_oth, logo_path=LOGO_PATH,
+    )
+    fingerprint = repr((selected_project, doc_args))
     gcol1, gcol2 = st.columns(2)
     with gcol1:
         if st.button("📄 Generate Products PO (.docx)", disabled=not ready, key="oth_gen"):
-            po_buf = generate_products_po_docx(
-                vendor_name=v["name"], vendor_contact=v.get("contact_name", ""),
-                vendor_email=v.get("email", ""), vendor_address=v.get("full_address", ""),
-                ship_to_lines=[ln for ln in ship_to_text.split("\n") if ln.strip()],
-                job_number=project_number, job_location=job_location,
-                po_date=datetime.now().strftime("%m/%d/%Y"), po_number=project_number,
-                requisitioner=requisitioner, shipped_via=shipped_via,
-                fob_point=fob_point, terms=terms, lines=order_lines_oth, logo_path=LOGO_PATH,
-            )
-            st.session_state["oth_po_buf"] = po_buf.getvalue()
-            st.session_state["oth_po_buf_name"] = (f"INOVUES_PO_{project_number}_Products_"
-                                                   f"{datetime.now().strftime('%Y%m%d')}.docx")
+            keep_document("oth_po_buf", generate_products_po_docx(**doc_args).getvalue(),
+                          f"INOVUES_PO_{project_number}_Products_{datetime.now().strftime('%Y%m%d')}.docx", fingerprint)
             st.success("✅ Products PO document ready!")
-        if "oth_po_buf" in st.session_state:
+        if current_document("oth_po_buf", fingerprint):
             st.download_button("💾 Download Products PO .docx", data=st.session_state["oth_po_buf"],
                                file_name=st.session_state.get("oth_po_buf_name", "INOVUES_PO_Products.docx"),
                                mime="application/vnd.openxmlformats-officedocument.wordprocessingml.document",
@@ -1885,24 +1982,20 @@ elif po_type_key == rules.OTHER:
             if "oth_po_buf" not in st.session_state:
                 st.warning("Generate the .docx first.")
             else:
-                with st.spinner("Creating PO in Odoo..."):
-                    try:
-                        po_id, po_name, po_info = create_odoo_po(
-                            vendor=v, po_lines=order_lines_oth, price_per_unit=None,
-                            project_number=project_number, project_name=selected_project or "",
-                            po_number=project_number, requisitioner=requisitioner,
-                            subtotal=subtotal_oth, grand_total=subtotal_oth,
-                            po_buf=io.BytesIO(st.session_state["oth_po_buf"]),
-                            po_type=rules.OTHER, po_date_str=datetime.now().strftime("%m/%d/%Y"),
-                            payment_term_id=payterm_map.get(terms) if terms else None,
-                            incoterm_id=incoterm_map.get(fob_label) if fob_label else None,
-                            date_planned=lead_date_oth,
-                            project_id=project_map.get(selected_project) if selected_project else None,
-                            products=all_products,
-                        )
-                        show_odoo_result(po_id, po_name, po_info)
-                    except Exception as e:
-                        st.error(f"❌ Error: {str(e)}")
+                create_and_show(
+                    "oth_po_buf", fingerprint,
+                    vendor=v, po_lines=order_lines_oth, price_per_unit=None,
+                    project_number=project_number, project_name=selected_project or "",
+                    po_number=project_number, requisitioner=requisitioner,
+                    subtotal=subtotal_oth, grand_total=subtotal_oth,
+                    po_type=rules.OTHER, po_date_str=datetime.now().strftime("%m/%d/%Y"),
+                    payment_term_id=payterm_map.get(terms) if terms else None,
+                    incoterm_id=incoterm_map.get(fob_label) if fob_label else None,
+                    date_planned=lead_date_oth,
+                    project_id=project_map.get(selected_project) if selected_project else None,
+                    products=all_products,
+                )
+        ask_again("oth_po_buf", fingerprint)
 
 else:
     if selected_project:

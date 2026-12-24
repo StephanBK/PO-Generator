@@ -40,6 +40,10 @@ class OdooError(Exception):
     pass
 
 
+class OdooNoAnswer(OdooError):
+    """The request went out and no clear answer came back: Odoo can have done the work, or not."""
+
+
 def to_body(method: str, args=(), kwargs=None) -> dict:
     """The JSON body for one call, from XML-RPC style (args, kwargs)."""
     names = POSITIONAL.get(method)
@@ -67,7 +71,7 @@ def call(url: str, db: str, key: str, model: str, method: str, args=(), kwargs=N
         r = requests.post(f"{url.rstrip('/')}/json/2/{model}/{method}", json=body,
                           headers={"Authorization": f"bearer {key}", "X-Odoo-Database": db}, timeout=timeout)
     except requests.RequestException as e:
-        raise OdooError(f"Odoo did not answer ({model}.{method}): {type(e).__name__}") from e
+        raise OdooNoAnswer(f"Odoo did not answer ({model}.{method}): {type(e).__name__}") from e
     if r.status_code >= 400:
         try:
             msg = r.json().get("message") or r.text
@@ -75,5 +79,7 @@ def call(url: str, db: str, key: str, model: str, method: str, args=(), kwargs=N
             msg = r.text
         if r.status_code in (401, 403):
             raise OdooError(f"Odoo refused the API key ({r.status_code}) for {model}.{method}: {str(msg)[:200]}")
-        raise OdooError(f"Odoo {model}.{method} returned {r.status_code}: {str(msg)[:300]}")
+        # 502, 503 and 504 come from the server in front of Odoo: Odoo itself can still do the work.
+        kind = OdooNoAnswer if r.status_code in (502, 503, 504) else OdooError
+        raise kind(f"Odoo {model}.{method} returned {r.status_code}: {str(msg)[:300]}")
     return r.json()

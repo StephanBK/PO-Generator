@@ -5,7 +5,7 @@ from .helpers import must, suspected_bug
 from .page import Page
 
 
-@suspected_bug("BUG P1", "the Word file on the order is the OLD one when something changes after 'Generate'")
+# was BUG P1: the Word file on the order is the OLD one when something changes after 'Generate'
 def test_the_attached_document_has_the_price_of_the_order(open_page, sim):
     page = open_page().other().other_line(0, "Freight", 1, 150).generate()
     page.set("Unit price 1", 200.0).create()
@@ -15,7 +15,7 @@ def test_the_attached_document_has_the_price_of_the_order(open_page, sim):
         must("$200.00" in page.attached_text(), "Odoo says $200.00, the attached document says $150.00")
 
 
-@suspected_bug("BUG P1", "the Word file on the order can name another vendor")
+# was BUG P1: the Word file on the order can name another vendor
 def test_the_attached_document_has_the_vendor_of_the_order(open_page, sim):
     sim.vendors.append(sim.vendor(301, "Second Vendor"))
     page = open_page().glass().generate().pick("Select Vendor", "Second Vendor").create()
@@ -24,7 +24,7 @@ def test_the_attached_document_has_the_vendor_of_the_order(open_page, sim):
         must("Second Vendor" in page.attached_text(), "the order is for Second Vendor, the document is for Test Vendor")
 
 
-@suspected_bug("BUG P4", "a second click on 'Create Draft PO in Odoo' makes the same order again")
+# was BUG P4: a second click on 'Create Draft PO in Odoo' makes the same order again
 def test_a_second_click_does_not_make_a_second_order(open_page, sim):
     page = open_page().other().other_line(0, "Freight", 1, 150)
     page.order()
@@ -32,7 +32,7 @@ def test_a_second_click_does_not_make_a_second_order(open_page, sim):
     must(len(sim.orders) == 1, f"{len(sim.orders)} orders in Odoo")
 
 
-@suspected_bug("BUG P5", "when a step after the order fails, the page shows only an error: the person orders again")
+# was BUG P5: when a step after the order fails, the page shows only an error: the person orders again
 @pytest.mark.parametrize("model, method", [("ir.attachment", "create"), ("purchase.order", "message_post"),
                                            ("purchase.order.line", "search_read")])
 def test_a_half_finished_order_is_named_on_the_page(open_page, sim, model, method):
@@ -111,3 +111,71 @@ def test_the_page_works_again_when_odoo_works_again(open_page, sim):
     assert "Could not load projects" in page.warnings()
     page.run()
     must("Could not load projects" not in page.warnings(), "the old error is still there")
+
+
+# ---------------- the corrections of Dec 24 2026, in more detail ----------------
+def test_an_old_document_cannot_be_downloaded(open_page, sim):
+    page = open_page().other().other_line(0, "Freight", 1, 150).generate()
+    assert "oth_po_buf" in page.at.session_state
+    page.set("Unit price 1", 200.0)
+    assert "oth_po_buf" not in page.at.session_state and "Generate the .docx again" in page.warnings()
+    assert "$200.00" in (page.order() and page.attached_text())                  # generate again, then it works
+
+
+def test_the_same_order_again_only_after_a_yes(open_page, sim):
+    page = open_page().other().other_line(0, "Freight", 1, 150)
+    page.order()
+    page.create()
+    assert "Nothing was created" in page.warnings() and "P00077" in page.warnings()
+    page.at.checkbox[0].check()
+    page.run().create()
+    assert len(sim.orders) == 2 and "P00078" in page.shown()
+    page.create()                                                                # the yes was for one order only
+    assert len(sim.orders) == 2 and "P00077, P00078" in page.warnings()
+
+
+def test_another_person_cannot_make_the_same_order(open_page, sim):
+    open_page().glass().order()
+    page = open_page().glass().generate().create()
+    assert len(sim.orders) == 1 and "P00077" in page.warnings()
+
+
+def test_a_cancelled_order_or_another_total_is_not_the_same_order(open_page, sim):
+    page = open_page().glass()
+    page.order()
+    page.set("Price per ft", 11.0).order()                                       # another price
+    sim.orders[78]["state"] = "cancel"
+    page.generate().create()
+    assert len(sim.orders) == 3
+
+
+def test_an_order_that_odoo_made_without_an_answer_is_found(open_page, sim):
+    sim.fail("purchase.order", "create", "timeout_after")
+    page = open_page().glass().generate().create()
+    assert len(sim.orders) == 1 and "P00077" in page.shown() and not page.at.error and len(sim.attached) == 1
+
+
+def test_an_unclear_order_is_looked_for_at_the_next_click(open_page, sim):
+    sim.fail("purchase.order", "create", "timeout_after")
+    page = open_page().glass().generate()
+    look = sim._purchase_order__search_read
+    answers = [[], []]                                                           # Odoo does not show it yet
+    sim._purchase_order__search_read = lambda args, kw: answers.pop() if answers else look(args, kw)
+    assert "not clear if Odoo has this order" in page.create().warnings()
+    page.create()
+    assert len(sim.orders) == 1 and "P00077" in page.warnings()
+
+
+def test_a_tag_that_could_not_be_removed_is_shown(open_page, sim):
+    page = open_page().other(project="INO-035 Test Job").other_line(0, "Gasket", 100, 1).generate()
+    sim.fail("purchase.order.line", "write")
+    page.create()
+    assert "Do not create it again" in page.warnings() and "project tag is still on the stock lines" in page.warnings()
+
+
+@pytest.mark.parametrize("price, qty", [(3.333333, 7), (0.005, 1000), (12.345, 3)])
+def test_small_rounding_differences_are_still_the_same_order(price, qty):
+    import odoo_rules as rules
+    lines = [(0, 0, {"product_qty": qty, "price_unit": price})]
+    assert rules.same_total(lines, round(qty * round(price, 2), 2)) and rules.same_total(lines, round(qty * price, 2))
+    assert not rules.same_total(lines, qty * price + qty)

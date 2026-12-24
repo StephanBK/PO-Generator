@@ -1,7 +1,7 @@
 # Test suite for purchase orders: PO Generator
 
-**State on Dec 23 2026: run with the simulated Odoo.** Parts 1 to 5 (128 tests): 105 passed, 23 xfailed, 0 failed. All 15 bugs are proven.
-Part 6 (the Odoo test copy) ran on Dec 24 2026: 2 passed.
+**State on Dec 24 2026: all tests are run, also in the Odoo test copy.** P1 to P5 are corrected and their tests pass.
+The tests of the open bugs show as xfailed.
 The expected numbers come from reading the code and from hand arithmetic.
 
 Run (parts 1 to 5, no real Odoo, no network):
@@ -16,29 +16,29 @@ Run (parts 1 to 5, no real Odoo, no network):
 | 3 | `test_3_page.py` | the 3 PO types, clicked like a person; Odoo problems |
 | 4 | `test_4_bugs.py` | bugs of the page |
 | 5 | `test_5_copy_guard.py` | the lock against the live Odoo, the list of what to delete |
-| 6 | `test_6_odoo_copy.py` | 2 orders in the real Odoo test copy |
+| 6 | `test_6_odoo_copy.py` | 3 orders in the real Odoo test copy |
 
 Helpers: `sim.py` (simulated Odoo), `page.py` (clicks), `appcode.py` (single functions of app.py).
 
-## Bugs (proven with the simulated Odoo on Dec 23 2026, not fixed)
+## Bugs (proven with the simulated Odoo on Dec 23 2026)
 
-| No. | What goes wrong |
-|---|---|
-| P1 | Something changes after "Generate": the order gets the OLD Word file (old price or vendor) |
-| P2 | A glass row with a quantity that cannot be read disappears with no message |
-| P3 | A glass row with no area is accepted; Odoo gets no line for it, or the order fails |
-| P4 | A second click on "Create Draft PO in Odoo" makes the order again |
-| P5 | A step after the order fails: the page does not say that the order exists |
-| P6 | Packaging, shipping, tax and other costs of a glass PO are not on the Odoo order |
-| P7 | An aluminium line with quantity 0 still needs a product |
-| P8 | 2 projects or vendors with the same name: only one can be selected |
-| P9 | Glass and aluminium: no warning for a price of $0.00 |
-| P10 | `<` or `&` in a name breaks the message on the Odoo order |
-| P11 | 2 people with the same first name: the app picks one as Buyer |
-| P12 | An expired vendor price is still used |
-| P13 | Long quantities are rounded in the Products document (12,345.75 shows as 12345.8) |
-| P14 | One short Odoo problem stays on the page for up to 5 minutes |
-| P15 | Optimizer file with only-digit part numbers: the first 0 is lost, 03111 is written as 3111 on the PO |
+| No. | What goes wrong | State |
+|---|---|---|
+| P1 | Something changes after "Generate": the order gets the OLD Word file (old price or vendor) | **corrected Dec 24 2026** |
+| P2 | A glass row with a quantity that cannot be read disappears with no message | **corrected Dec 24 2026** |
+| P3 | A glass row with no area is accepted; Odoo gets no line for it, or the order fails | **corrected Dec 24 2026** |
+| P4 | A second click on "Create Draft PO in Odoo" makes the order again | **corrected Dec 24 2026** |
+| P5 | A step after the order fails: the page does not say that the order exists | **corrected Dec 24 2026** |
+| P6 | Packaging, shipping, tax and other costs of a glass PO are not on the Odoo order | open |
+| P7 | An aluminium line with quantity 0 still needs a product | open |
+| P8 | 2 projects or vendors with the same name: only one can be selected | open |
+| P9 | Glass and aluminium: no warning for a price of $0.00 | open |
+| P10 | `<` or `&` in a name breaks the message on the Odoo order | open |
+| P11 | 2 people with the same first name: the app picks one as Buyer | open |
+| P12 | An expired vendor price is still used | open |
+| P13 | Long quantities are rounded in the Products document (12,345.75 shows as 12345.8) | open |
+| P14 | One short Odoo problem stays on the page for up to 5 minutes | open |
+| P15 | Optimizer file with only-digit part numbers: the first 0 is lost, 03111 is written as 3111 on the PO | open |
 
 ## Decisions for Stephan (tests with the mark `decision` pin what the app does today)
 

@@ -3,6 +3,7 @@ order numbers that count up, orders that stay, any vendors / products / files, a
 
 It stands in for `requests.post`, so no request can leave the computer.
 Failures: sim.fail(model, method) = Odoo answers 500. sim.fail(model, method, "timeout") = no answer.
+sim.fail(model, method, "timeout_after") = no answer, but Odoo DID the work (the dangerous one).
 """
 import base64
 import io
@@ -80,6 +81,9 @@ class PoSim(FakeOdoo):
         for f in self.failures:
             if f[:2] == [model, method] and f[3] > 0:
                 f[3] -= 1
+                if f[2] == "timeout_after":
+                    super().post(url, json=json, headers=headers, timeout=timeout)
+                    raise requests.ReadTimeout("simulated: no answer, but the work was done")
                 if f[2] == "timeout":
                     raise requests.ReadTimeout("simulated: no answer")
                 return _Response(500, {"message": "simulated Odoo error"})
@@ -128,6 +132,14 @@ class PoSim(FakeOdoo):
             rows.append({"id": po * 100 + i, "product_id": [l["product_id"], "x"], "analytic_distribution": tag, "vals": l})
         self.orders[po], self.order_lines[po] = dict(vals, id=po, name=f"P{po:05d}", state="draft"), rows
         return po
+
+    def _purchase_order__search_read(self, args, kw):
+        want = {(field, op): value for field, op, value in args[0]}
+        assert set(want) == {("origin", "="), ("partner_id", "="), ("state", "!=")}, args[0]
+        return [{"id": o["id"], "name": o["name"], "state": o["state"],
+                 "amount_untaxed": round(sum(round(l["product_qty"] * l["price_unit"], 2) for l in self.lines_of(o["id"])), 2)}
+                for o in self.orders.values() if o["origin"] == want["origin", "="]
+                and o["partner_id"] == want["partner_id", "="] and o["state"] != want["state", "!="]]
 
     def _purchase_order__read(self, args, kw):
         return [{"id": i, "name": self.orders[i]["name"]} for i in args[0]]

@@ -89,3 +89,13 @@ def test_glass_order_in_the_copy(call, scene, recorder):
     assert not page.at.error, [e.value for e in page.at.error]
     head, (_line,) = _made(call, recorder)
     assert head["state"] == "draft" and head["amount_untaxed"] == pytest.approx(400.0)              # 40 ft² x $10
+
+
+def test_the_second_click_makes_no_second_order_in_the_copy(call, scene, recorder):
+    page = Page(None).glass(price=10.333, project=f"{scene['tag']} Job", vendor=f"{scene['tag']} Vendor")
+    page.type("Project / PO Number", scene["tag"]).generate().create()
+    assert not page.at.error, [e.value for e in page.at.error]
+    before = [r["id"] for r in recorder.rows if r["model"] == "purchase.order"]
+    page.create()
+    assert [r["id"] for r in recorder.rows if r["model"] == "purchase.order"] == before
+    assert "Nothing was created" in page.warnings()                              # Odoo gave the first order back

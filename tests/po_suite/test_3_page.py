@@ -23,7 +23,7 @@ def test_looking_around_writes_nothing_to_odoo(open_page, sim):
 
 def test_the_app_never_confirms_an_order(open_page, sim):
     open_page().glass().order()
-    assert {meth for m, meth in sim.calls if m == "purchase.order"} == {"create", "read", "message_post"}
+    assert {meth for m, meth in sim.calls if m == "purchase.order"} == {"search_read", "create", "read", "message_post"}
 
 
 def test_nothing_is_created_before_the_document_is_generated(open_page, sim):

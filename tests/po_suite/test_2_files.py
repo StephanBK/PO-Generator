@@ -53,8 +53,8 @@ def test_a_wrong_file_gives_an_error_not_a_crash(appcode, content):
     assert lines == [] and err
 
 
-@suspected_bug("BUG P2", "a glass row with a quantity that cannot be read is dropped with no message: glass is missing on the PO")
-@pytest.mark.parametrize("qty", ["5 pcs", None, "five"])
+# was BUG P2: a glass row with a quantity that cannot be read is dropped with no message: glass is missing on the PO
+@pytest.mark.parametrize("qty", ["5 pcs", None, "five", 2.5, -1])
 def test_a_row_that_cannot_be_read_is_reported(appcode, qty):
     bad = list(W2)
     bad[5] = qty
@@ -63,7 +63,7 @@ def test_a_row_that_cannot_be_read_is_reported(appcode, qty):
     must(err or len(lines) == 2, f"W2 disappeared: lines {[l['tag'] for l in lines]}, message {err!r}")
 
 
-@suspected_bug("BUG P3", "a glass row with no area is accepted: Odoo gets no line for it, or the order fails")
+# was BUG P3: a glass row with no area is accepted: Odoo gets no line for it, or the order fails
 @pytest.mark.parametrize("area", [None, 0.0])
 def test_a_row_with_no_area_is_reported(appcode, area):
     bad = list(W2)
@@ -71,6 +71,19 @@ def test_a_row_with_no_area_is_reported(appcode, area):
     lines, err = appcode["parse_glass_file"](glass_file([W1, bad]))
     w2 = next((l for l in lines if l["tag"] == "W2"), None)
     must(err or (w2 and math.isfinite(w2["area_total"]) and w2["area_total"] > 0), f"accepted: {w2}")
+
+
+def test_the_message_names_each_bad_row(appcode):
+    bad, worse = list(W2), list(W1)
+    bad[5], worse[0], worse[6] = "5 pcs", "W9", None
+    lines, err = appcode["parse_glass_file"](glass_file([W1, bad, worse]))
+    assert lines == [] and "row W2" in err and "5 pcs" in err and "row W9" in err and "area" in err and "row W1" not in err
+
+
+def test_a_note_under_the_table_is_not_a_piece_of_glass(appcode):
+    note = ("Check the sizes on site", None, None, None, None, None, None)
+    lines, err = appcode["parse_glass_file"](glass_file([W1, TOTALS, note]))
+    assert err is None and [l["tag"] for l in lines] == ["W1"]
 
 
 # ---------------- optimizer file ----------------
