@@ -167,6 +167,9 @@ class FakeOdoo:
                       for i, line in enumerate(vals["order_line"])]
         return 77
 
+    def _purchase_order__search_read(self, args, kw):
+        return []                       # no order with the same source document yet
+
     def _purchase_order__read(self, args, kw):
         return [{"id": 77, "name": "P00099"}]
 
