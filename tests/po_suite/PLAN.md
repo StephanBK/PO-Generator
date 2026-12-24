@@ -1,7 +1,7 @@
 # Test suite for purchase orders: PO Generator
 
 **State on Dec 23 2026: run with the simulated Odoo.** Parts 1 to 5 (128 tests): 105 passed, 23 xfailed, 0 failed. All 15 bugs are proven.
-Part 6 (the Odoo test copy) has not run yet.
+Part 6 (the Odoo test copy) ran on Dec 24 2026: 2 passed.
 The expected numbers come from reading the code and from hand arithmetic.
 
 Run (parts 1 to 5, no real Odoo, no network):
